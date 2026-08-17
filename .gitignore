@@ -1,0 +1,16 @@
+# 密钥
+.token
+*.token
+
+# Python
+__pycache__/
+*.pyc
+
+# 项目产物（译稿、OCR 缓存、Word 成品、PDF）
+译文/
+work/
+*.docx
+*.pdf
+术语表.md
+glossary.json
+进度.md
