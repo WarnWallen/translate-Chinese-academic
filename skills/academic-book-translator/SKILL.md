@@ -6,18 +6,21 @@ description: 英文学术书（含脚注、词汇表键位、原书页码）翻�
 # 学术书翻译流水线（全局版）
 
 适用于任意项目。脚本在本技能目录 `scripts/` 下；
-约定手册模板见 `examples/README_约定_辽代示例.md`（新项目请把"项目约定"一段写入项目根的 `work/README_约定.md`）。
+约定手册模板见 `scripts/_conventions.md`（新项目请把"项目约定"一段写入项目根的 `work/README_约定.md`）。
 
 ## 流程总览
 
 ```
 原书 PDF（放在项目根目录）
-  ├─ 1) scripts/ocr_api.py          逐页 OCR（正文页、词汇表左右栏裁剪）
-  ├─ 2) scripts/api_assemble.py     按页组装正文（自动插入 <!-- p.N --> 锚点）
-  ├─ 3) 翻译：每章一个 translator 子代理并行（注入术语表 + 约定）
-  ├─ 4) scripts/verify_glossary.py  词汇表键位自动核对（报告→待核→--apply）
-  ├─ 5) scripts/check_anchors.py    全书锚点/一致性/DOCX 回归
-  └─ 6) scripts/md2docx.py          合成 Word（全本+分章；页边码=浮动文本框）
+  ├─ 1) scripts/ocr_api.py          逐页 OCR（正文页、词汇表左右栏裁剪；自动归一上标、单存脚注块）
+  ├─ 2) scripts/api_assemble.py     按页组装正文（自动插入 <!-- p.N --> 锚点）；
+  │    scripts/assemble_footnotes.py 脚注书改用此脚本（文本层真值表驱动，见下）
+  ├─ 3) scripts/split_chapter.py    长章按锚点切块（子代理安全阈值内）
+  ├─ 4) 翻译：每块一个 translator 子代理并行（注入术语表 + 约定）
+  ├─ 5) scripts/merge_chunks.py     合并分块译文 + 锚点/注释验收
+  ├─ 6) scripts/verify_glossary.py  词汇表键位自动核对（报告→待核→--apply）
+  ├─ 7) scripts/check_anchors.py    全书锚点/一致性/DOCX 回归
+  └─ 8) scripts/md2docx.py          合成 Word（全本+分章；页边码=浮动文本框）
 ```
 
 ## 表格类书目快速通道（编年表/附录大表等）
@@ -36,7 +39,7 @@ description: 英文学术书（含脚注、词汇表键位、原书页码）翻�
    主模型触点只有一次：看最终报告并抽查 1–2 页。
 4. **手改限额**：主模型手改 ≤3 处/文件；其余全部进问题清单交翻译/校对子代理。
 5. **页底注**：译文里注释按"上标所在页"分块（页锚点之间，`---` 分隔线之后），
-   用 `examples/scripts/move_notes.py` 这类脚本自动归位（上标第 k 次出现 ↔ 同号注第 k 条，
+   用 `scripts/move_notes.py` 这类脚本自动归位（上标第 k 次出现 ↔ 同号注第 k 条，
    支持原书分节重编的重号）；Word 里渲染为页底注块。
 6. **交付**：`md2docx.py` 支持管道表渲染（项目工作副本或技能脚本皆可）。
 
@@ -73,6 +76,31 @@ python "<技能目录>/scripts/ocr_api.py" --pages 392-393 --out work/api_chX \
     --dpi 300 --crop 185,40,375,600 --tag _R
 ```
 （页幅若非 376×607pt，先量一下再定裁剪坐标。）
+
+### 脚注重建组装（脚注书用）
+```bash
+# 印刷页 = 0基页号 - offset（必填，先抽2-3页核对）；--roman-front 指定罗马页数
+python "<技能目录>/scripts/assemble_footnotes.py" --pdf 书.pdf --api work/api_ch3 \
+    --pages 95-122 --offset 22 --roman-front 22 --out work/src/第3章_src.md
+# 报告"缺号注释/真值注未找到文本"时，对相关页重扫页底补扫缓存后补入：
+python "<技能目录>/scripts/ocr_api.py" --pages 128,152 --out work/api_fnb \
+    --dpi 300 --crop 0,350,432,616 --tag _B
+python "<技能目录>/scripts/assemble_footnotes.py" ... --api-aux work/api_fnb
+```
+- 原理：脚注注号在文本层为 ≤6.5pt 小字（正文上标为 7pt），可精确提取每页真值注号；
+  PaddleOCR-VL 的 markdown 输出会吞掉脚注块，但 layout 的 parsing_res_list 有留存。
+- 分配规则：带标记片段按号入位 → 无标记片段按页首真值号/前页尾注归位 → 缺号时
+  真值锚定拆分粘连（"…did. 78 Hope…"）→ 仍缺则报"缺号注释"供人工处置。
+
+### 分块翻译（长章必用）
+```bash
+# 1) 切块：每块 ≤ 约 11KB 源文（translator 子代理大任务会静默失败，实测安全阈值）
+python "<技能目录>/scripts/split_chapter.py" --src work/src/第3章_src.md --out work/chunks/ch3
+# 2) 逐块并行派 translator 子代理（读 manifest 取块文件与注范围）
+# 3) 合并 + 验收：
+python "<技能目录>/scripts/merge_chunks.py" --parts 块1.md,块2.md,块3.md \
+    --out 译文/第3章.md --expect-anchors 28 --expect-notes 122
+```
 
 ### 词汇表键位核对
 ```bash
@@ -119,11 +147,30 @@ python "<技能目录>/scripts/capture_figure_pages.py" --mode auto            #
 
 - **assembler**（`.opencode/agents/assembler.md`）：表格类书目 OCR 源文组装（体例卡+批量+自检），
   调试过程不出子代理上下文，只回传结论与问题清单；
-- **translator**（`.opencode/agents/translator.md`）：单章翻译，遵守上标/锚点/尾注规范；
+- **translator**（`.opencode/agents/translator.md`）：单块翻译，遵守上标/锚点/尾注规范与落盘契约
+  （必须写盘并返回路径+锚点数+注释条数；大任务需更小分块时如实报告）；
 - **verifier**（`.opencode/agents/verifier.md`）：跑 verify/check，处理待核清单，不润色译文。
+
+## 主模型工作铁律
+
+- **主模型不迭代调试组装**：体例卡/报告核实后，试错循环全部交给 assembler/verifier
+  子代理；主模型触点只在验收报告与抽查（1–2 页）。
+- **主模型不整章手译**：翻译一律 split_chapter.py 分块 → translator 子代理并行 →
+  merge_chunks.py 验收；子代理空跑/超限时应报告"需更小分块"，主模型只处置残余
+  （缺号注释、粘连待核等报告条目）。
+- **源文单文件 ≤ 45KB**：Read 工具有 50KB 截断；超长章节先切块再读。
+
+## 成本管控
+
+- 项目根建 `进度.md`，分阶段记耗时/费用（勘测/OCR/组装/翻译/校对/合成），
+  开工前先读、收工后更新——重跑时据此复用缓存与已译章。
+- 翻译两档：初稿用 fast 模型并行跑 translator 子代理（量大便宜）；merge_chunks
+  结构校验通过后，每章抽 1–2 块用强模型通读润色；全书抽校导论+结论+每章首尾页。
 
 ## 注意事项
 
 - 每章修完键位后跑一次 check_anchors（第 2 项：正文上标⊆词汇表字母）；
 - verify 对旧缓存（无字母右栏/行内混排）噪声较多——首选新鲜左右栏裁剪目录；
-- 低置信度条目永远只进"待核清单"，`--apply` 不会碰它们。
+- 低置信度条目永远只进"待核清单"，`--apply` 不会碰它们；
+- check_anchors / api_assemble / md2docx 会自动读 `work/book_config.json`
+  （offset、roman_front、章页表、书名）；无配置文件时才回退旧版内置表（可能误报）。

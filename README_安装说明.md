@@ -8,19 +8,26 @@
 ```
 学术书翻译流水线-agent/
 ├── skills/academic-book-translator/     ← 技能（装到 ~/.config/opencode/skills/）
-│   ├── SKILL.md                          （流程总览、表格书快速通道、脚本用法）
+│   ├── SKILL.md                          （流程总览、表格书快速通道、主模型铁律、成本管控）
 │   └── scripts/
-│       ├── ocr_api.py                    PaddleOCR-VL API 逐页 OCR（退避重试，缓存 md+layout）
-│       ├── api_assemble.py               正文页按页组装（自动插页锚点，散文书用）
+│       ├── ocr_api.py                    PaddleOCR-VL API 逐页 OCR（退避重试；自动归一上标格式、
+│       │                                 单存 footnote 块，缓存 md+layout）
+│       ├── api_assemble.py               正文页按页组装（自动插页锚点；表格 HTML 自动转 markdown；
+│       │                                 图片转 [图表页] 占位；offset 从 book_config 读）
+│       ├── assemble_footnotes.py         ★脚注书组装器：文本层真值表（≤6.5pt 注号）驱动重建
+│       │                                 逐页脚注（标记/顺序/粘连拆分三级规则，缺号报告）
 │       ├── assemble_table_book.py        ★表格书源文组装器（样板探测+批量+页底注重建+自检）
+│       ├── split_chapter.py              长章按页锚点切块（translator 子代理安全阈值内）
+│       ├── merge_chunks.py               合并分块译文 + 锚点/注释验收
 │       ├── verify_glossary.py            词汇表键位核对（报告→待核→--apply）
-│       ├── check_anchors.py              全书锚点/一致性/DOCX 回归
-│       ├── md2docx.py                    译文 MD → Word（页边码=浮动文本框）
+│       ├── check_anchors.py              全书锚点/一致性/DOCX 回归（读 work/book_config.json）
+│       ├── md2docx.py                    译文 MD → Word（页边码=浮动文本框；插图占位提醒）
 │       ├── gen_glossary_json.py          术语表 MD → glossary.json
-│       └── capture_figure_pages.py       插图/版式页候选整页截图
+│       ├── capture_figure_pages.py       插图/版式页候选整页截图
+│       └── bookcfg.py                    项目图书常数读取（work/book_config.json）
 ├── agents/                               ← 子代理（装到 ~/.config/opencode/agents/）
 │   ├── assembler.md                      ★表格书 OCR 源文组装（调试不出子代理上下文）
-│   ├── translator.md                     单章翻译（上标/锚点/尾注规范）
+│   ├── translator.md                     单块翻译（上标/锚点/尾注规范 + 落盘契约）
 │   └── verifier.md                       校对：跑 verify/check，处理待核清单
 └── examples/                             ← 辽代社会史节选实战示例（供讨论参考）
     ├── scripts/
@@ -41,14 +48,38 @@
    PaddleOCR-VL（paddleocr.aistudio-app.com）的 bearer token（本包已剔除，勿在讨论中泄露）；
 4. 依赖：python + pymupdf / requests / python-docx / lxml / Pillow。
 
+## 项目初始化
+
+每本书在项目根建 `work/book_config.json`（脚本自动读取；不建则部分功能回退旧默认）：
+
+```json
+{
+  "offset": 22, "roman_front": 22,
+  "title": "书名", "subtitle": "副题", "docx": "中译本.docx",
+  "chapters": { "00_前言.md": ["vii", "xxii"], "01_导论.md": [1, 8] }
+}
+```
+
 ## 快速验证（无 OCR 密钥也可跑）
 
 ```
 python skills/academic-book-translator/scripts/assemble_table_book.py --pdf 任意含文本层PDF.pdf --pages 0-1 --probe --api 任意缓存目录
 python skills/academic-book-translator/scripts/check_anchors.py --dir 译文
+python skills/academic-book-translator/scripts/split_chapter.py --src 某章_src.md --out 分块目录
 ```
 
-## 本次实战沉淀的核心经验（表格书）
+## 实战沉淀的核心经验
+
+### 散文书（《元代思想》576 页、《蒙古帝国女性》360 页）
+
+- **脚注重建**：PaddleOCR-VL 的 markdown 输出会吞脚注块，但 layout 里有留存；
+  脚注注号在文本层为 ≤6.5pt 小字（正文上标 7pt）→ 真值表精确提取每页注号，
+  标记/顺序/粘连拆分三级分配，缺号明确报告页码+注号。
+- **分块翻译**：translator 子代理对超过 ~35KB 的任务会静默空跑（不落盘），
+  ≤12KB 正常——长章必须 split_chapter 切块、并行翻译、merge_chunks 验收。
+- **落盘契约**：子代理必须写盘并返回"路径+锚点数+注释条数"，主模型据此验收、失败重试。
+
+### 表格书（辽代社会史节选）
 
 - 样板先行：先 OCR 1–2 页出体例卡（页偏移/栏 x0/上标方案），未定体例不批量 OCR；
 - 组装下放：结构重建的试错全部在 assembler 子代理内循环，主模型只看最终报告；
@@ -59,12 +90,19 @@ python skills/academic-book-translator/scripts/check_anchors.py --dir 译文
 
 ## 待改进清单（讨论议题）
 
-1. 全局版 `md2docx.py` 尚无管道表渲染——本次在 `examples/scripts/md2docx_qk.py`
-   里加了（Word 真表格 + 页底注分隔线），建议合并回技能全局版；
-2. `check_anchors.py` 页码偏移写死 `idx+19`、章页范围表为元代思想史专用 → 参数化；
-3. `ocr_api.py` 里 `_LEGACY_PDF` 指向某本具体书 → 应删除；
-4. `assemble_table_book.py` 对非五栏分表/散文混合页仍需手工组装
+1. 全局版 `md2docx.py` 尚无管道表渲染——`examples/scripts/md2docx_qk.py`
+   里有（Word 真表格 + 页底注分隔线），建议合并回技能全局版；
+2. `assemble_table_book.py` 对非五栏分表/散文混合页仍需手工组装
    （`--skip-pages` + 体例卡人工补写）→ 可做 per-page 覆盖配置；
-5. translator 子代理读 API 缓存 JSON 较占上下文 → 可预抽取"专名对照表"替代全量 JSON；
-6. 页底注目前是"每页注块"而非 Word 原生脚注（后者可自动排页脚，但会丢失原书编号）——
-   是否值得做自定义编号映射值得讨论。
+3. 脚注书残余 ~1–2 条/书的粘连缺失注（如"…did. 78 Hope…"同句粘连）依赖人工处置，
+   可考虑加文本层兜底抽取 + 变音修复；
+4. 页底注目前是"每页注块"而非 Word 原生脚注（后者可自动排页脚，但会丢失原书编号）——
+   是否值得做自定义编号映射值得讨论；
+5. 两档翻译（fast 初稿 + 强模型抽校）目前是流程约定，可进一步做成脚本自动抽校。
+
+## 变更记录
+
+- v1：初始导出（表格书通道 + 元代思想史工具链）
+- v2：脚注重建固化（assemble_footnotes.py）、分块翻译（split/merge）、
+  配置外置（bookcfg + book_config.json）、表格自动转 markdown、
+  主模型铁律与成本管控写入 SKILL.md

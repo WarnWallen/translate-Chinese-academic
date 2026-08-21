@@ -14,11 +14,13 @@ import sys, io, os, re, glob, json, zipfile, argparse
 from lxml import etree
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bookcfg
 
 BASE = os.getcwd()
 
-# 文件名 -> (起始页, 结束页)（原书印刷页；前言用罗马数字）
-CHAPTER_PAGES = [
+# 旧版内置页表（仅当项目没有 work/book_config.json 时兜底，勿用于新书）
+LEGACY_CHAPTER_PAGES = [
     ('00_前言.md', ('vii', 'viii')),
     ('01_导论.md', (1, 26)),
     ('02_第一章_马端临.md', (27, 88)),
@@ -59,10 +61,19 @@ def main():
     ap.add_argument('--docx', default=None, help='合成 DOCX 路径（可选自检）')
     ap.add_argument('--pdf', default=None, help='原书 PDF 路径（可选页眉交叉）')
     ap.add_argument('--dir', default=None, help='译文 MD 目录（缺省 <cwd>/译文）')
+    ap.add_argument('--config', default=None, help='book_config.json 路径（缺省自动找 work/）')
+    ap.add_argument('--offset', type=int, default=None, help='页眉交叉的页偏移（缺省读配置，再缺省 19）')
     args = ap.parse_args()
 
     md_dir = args.dir or os.path.join(BASE, '译文')
-    known = dict(CHAPTER_PAGES)
+    cfg = bookcfg.load(args.config)
+    if cfg:
+        known = {k: tuple(v) for k, v in (cfg.get('chapters') or {}).items()}
+        offset = args.offset if args.offset is not None else cfg.get('offset', 19)
+    else:
+        known = dict(LEGACY_CHAPTER_PAGES)
+        offset = args.offset if args.offset is not None else 19
+        print('  [注意] 未找到 work/book_config.json，使用旧版内置页表（可能误报）')
     errors = 0
     anchor_seq = []   # (file, page_str) 全书顺序
 
@@ -129,11 +140,11 @@ def main():
             v = page_val(p)
             if v < 1:
                 continue
-            idx = v + 19
+            idx = v + offset
             if idx >= len(doc):
                 print('  [注意] %s p.%s 超出 PDF 页数' % (fn, p))
                 continue
-            txt = doc[idx].get_text()[:120]
+            txt = doc[idx].get_text()
             if str(v) not in txt:
                 unreadable += 1
                 if unreadable <= 10:
@@ -145,7 +156,7 @@ def main():
         print('  [跳过] 未找到 PDF')
 
     print('== 4. DOCX 自检 ==')
-    docx_path = args.docx or os.path.join(BASE, '中译本.docx')
+    docx_path = args.docx or os.path.join(BASE, cfg.get('docx', '中译本.docx'))
     if os.path.exists(docx_path):
         z = zipfile.ZipFile(docx_path)
         xml = z.read('word/document.xml').decode('utf-8')

@@ -228,6 +228,16 @@ def main():
         sys.exit(1)
     FILES = sorted(f for f in os.listdir(md_dir) if f.endswith('.md'))
 
+    # 插图/图表占位提醒：译文中的 [图表页]/[家系图页]/[地图页] 需人工插图
+    fig_pages = 0
+    for fn in FILES:
+        t = open(os.path.join(md_dir, fn), encoding='utf-8').read()
+        fig_pages += len(re.findall(r'\[(?:图表页|家系图页|地图页)[^\]]*\]', t))
+    if fig_pages:
+        print('提示：译文中有 %d 处图表/家系图/地图占位。请跑'
+              ' capture_figure_pages.py 生成整页截图（work/figure_pages/），'
+              '手工裁图后插入 Word。' % fig_pages)
+
     # 合成全本
     if not args.no_combined:
         doc = Document()

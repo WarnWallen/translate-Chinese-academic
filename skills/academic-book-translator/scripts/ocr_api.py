@@ -1,4 +1,4 @@
-import sys, io, os, json, time, argparse, glob
+import sys, io, os, json, time, argparse, glob, re
 import requests
 import fitz
 
@@ -6,7 +6,8 @@ sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='repla
 
 JOB_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
 MODEL = "PaddleOCR-VL-1.6"
-# PDF 优先取 --pdf 参数；否则取当前目录下的 *.pdf
+# PDF 优先取 --pdf 参数；否则取当前目录下的 *.pdf；都没有时回退到本书默认路径
+_LEGACY_PDF = r'D:\小图书馆\Softs\大翻译工作流\Yüan thought Chinese thought and religion under the Mongols -- Chan, Hok-lam; De Bary, Wm_ Theodore, 1919-2017; American -- Neo-Confucian studies, New -- isbn13 9780231053242 -- 7dbe9a3717ff462343142e8f57d5bf7a -- .pdf'
 _PDF_OVERRIDE = None
 
 
@@ -16,6 +17,8 @@ def resolve_pdf():
     cand = glob.glob('*.pdf')
     if cand:
         return cand[0]
+    if os.path.exists(_LEGACY_PDF):
+        return _LEGACY_PDF
     raise RuntimeError('未找到 PDF：请用 --pdf 指定，或在当前目录放置一个 *.pdf')
 
 
@@ -23,7 +26,7 @@ def pdf():
     return resolve_pdf()
 
 
-WORK = os.path.join(os.getcwd(), 'work')
+WORK = r'D:\小图书馆\Softs\大翻译工作流\work'
 
 OPT = {"useDocOrientationClassify": False, "useDocUnwarping": False, "useChartRecognition": False}
 
@@ -94,6 +97,10 @@ def poll_job(job_id):
         time.sleep(4)
 
 
+# 上标标记归一化：$ ^{n} $ / $ ^{[n]} $ / $ ^{{[n]}} $ / $ ^{{n}} $ 等变体 → $ ^{n} $
+SUP_CANON = re.compile(r'\$\s*\^\s*\{?\{?\[?(\d+)\]?\}?\}?\s*\$')
+
+
 def fetch_jsonl(json_url):
     r = requests.get(json_url, timeout=120)
     r.raise_for_status()
@@ -105,11 +112,21 @@ def fetch_jsonl(json_url):
         try:
             res = json.loads(line)['result']
             for lpr in res['layoutParsingResults']:
-                rec = {'md': lpr['markdown']['text']}
+                md = lpr['markdown']['text']
+                md = SUP_CANON.sub(r'$ ^{\1} $', md)
+                rec = {'md': md}
                 # 顺带保存版面块信息（类型/坐标等），供插图检测用；旧缓存无此字段
                 layout = {k: v for k, v in lpr.items() if k != 'markdown'}
                 if layout:
                     rec['layout'] = layout
+                # 脚注块单独保存：markdown 输出会忽略 footnote 块，但 parsing_res_list 里有
+                fns = []
+                for blk in (lpr.get('parsing_res_list') or []):
+                    if blk.get('block_label') == 'footnote':
+                        bbox = blk.get('block_bbox') or [0, 0]
+                        fns.append({'y': bbox[1], 'text': blk.get('block_content', '').strip()})
+                if fns:
+                    rec['footnotes'] = fns
                 out.append(rec)
         except Exception as e:
             out.append({'error': str(e), 'raw': line[:200]})
